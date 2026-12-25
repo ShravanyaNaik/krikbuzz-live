@@ -34,7 +34,6 @@ export default function Dashboard() {
   const [predictionStatus, setPredictionStatus] = useState(null);
   const [selectedBucket, setSelectedBucket] = useState('');
   const [predictionLoading, setPredictionLoading] = useState(false);
-  const [predictionMessage, setPredictionMessage] = useState('');
   const [predictionError, setPredictionError] = useState('');
 
   // LEADERBOARD
@@ -82,18 +81,19 @@ export default function Dashboard() {
       );
 
       const data = await response.json();
+      console.log('Prediction response:', response.status, data);
 
       if (!response.ok) {
-        throw new Error(
-          data.error || 'Could not load predictions.'
-        );
+        throw new Error(data.error || 'Could not load predictions.');
       }
 
       setPredictionStatus(data);
 
       if (data.prediction) {
-  setSelectedBucket(data.prediction.bucketId);
-}
+        setSelectedBucket(data.prediction.bucketId);
+      } else if (!data.locked) {
+        setSelectedBucket('');
+      }
 
       setPredictionError('');
     } catch (e) {
@@ -121,7 +121,7 @@ export default function Dashboard() {
     }
   }
 
-  // LOAD CHAT MESSAGES
+  // LOAD CHAT
   async function loadChat() {
     try {
       const response = await fetch(
@@ -132,9 +132,7 @@ export default function Dashboard() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(
-          data.error || 'Unable to load chat.'
-        );
+        throw new Error(data.error || 'Unable to load chat.');
       }
 
       setChatMessages(data.messages || []);
@@ -170,11 +168,7 @@ export default function Dashboard() {
           // LIVE COMMENTARY
           if (message.type === 'commentary') {
             setCommentary(previous => {
-              if (
-                previous.some(
-                  item => item.seq === message.seq
-                )
-              ) {
+              if (previous.some(item => item.seq === message.seq)) {
                 return previous;
               }
 
@@ -193,26 +187,18 @@ export default function Dashboard() {
           // LIVE CHAT
           if (message.type === 'chat') {
             setChatMessages(previous => {
-              if (
-                previous.some(
-                  item => item.id === message.message.id
-                )
-              ) {
+              if (previous.some(item => item.id === message.message.id)) {
                 return previous;
               }
 
-              return [
-                ...previous,
-                message.message
-              ].slice(-50);
+              return [...previous, message.message].slice(-50);
             });
 
             return;
           }
 
-          // LIVE BALL UPDATE
+          // LIVE BALL
           if (message.type !== 'ball') return;
-
           if (message.seq <= lastSeq) return;
 
           lastSeq = message.seq;
@@ -234,9 +220,7 @@ export default function Dashboard() {
         if (!stopped) {
           setError('Connection lost. Reconnecting...');
 
-          reconnectTimer = setTimeout(() => {
-            connectSocket();
-          }, 3000);
+          reconnectTimer = setTimeout(connectSocket, 3000);
         }
       };
 
@@ -285,10 +269,7 @@ export default function Dashboard() {
         setError(e.message);
 
         if (!stopped) {
-          reconnectTimer = setTimeout(
-            startConnection,
-            3000
-          );
+          reconnectTimer = setTimeout(startConnection, 3000);
         }
       }
     }
@@ -327,7 +308,7 @@ export default function Dashboard() {
     };
   }, []);
 
-  // LOAD CHAT WHEN DASHBOARD OPENS
+  // LOAD CHAT
   useEffect(() => {
     loadChat();
   }, []);
@@ -351,17 +332,15 @@ export default function Dashboard() {
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
-            message: chatInput.trim()
-          })
+            text: chatInput.trim()
+        })
         }
       );
 
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(
-          data.error || 'Unable to send message.'
-        );
+        throw new Error(data.error || 'Unable to send message.');
       }
 
       setChatInput('');
@@ -374,7 +353,7 @@ export default function Dashboard() {
     }
   }
 
-  // ASK GEMINI ABOUT THE LIVE MATCH
+  // ASK THE MATCH
   async function askMatch(e) {
     e.preventDefault();
 
@@ -402,9 +381,7 @@ export default function Dashboard() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(
-          data.error || 'Unable to get an answer.'
-        );
+        throw new Error(data.error || 'Unable to get an answer.');
       }
 
       setAnswer(data.answer);
@@ -417,53 +394,55 @@ export default function Dashboard() {
   }
 
   // SUBMIT PREDICTION
-  async function submitPrediction() {
-    if (!selectedBucket) {
-      setPredictionError(
-        'Please select a run bucket first.'
-      );
-      return;
-    }
 
-    setPredictionLoading(true);
-    setPredictionMessage('');
-    setPredictionError('');
-
-    try {
-      const response = await fetch(
-        `${API}/api/matches/demo/predictions`,
-        {
-          method: 'POST',
-          headers: {
-            ...authHeaders,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            bucketId: selectedBucket
-          })
-        }
-      );
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.error || 'Prediction failed.'
-        );
-      }
-
-      setPredictionMessage(data.message);
-
-      await loadPredictionStatus();
-      await loadLeaderboard();
-
-    } catch (e) {
-      setPredictionError(e.message);
-      await loadPredictionStatus();
-    } finally {
-      setPredictionLoading(false);
-    }
+async function submitPrediction() {
+  if (!selectedBucket) {
+    setPredictionError('Please select a run bucket first.');
+    return;
   }
+
+  if (!predictionStatus || predictionStatus.locked || predictionStatus.prediction) {
+    setPredictionError('Predictions are closed for this over.');
+    return;
+  }
+
+  setPredictionLoading(true);
+  setPredictionError('');
+
+  try {
+    const response = await fetch(
+      `${API}/api/matches/demo/predictions`,
+      {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          innings: predictionStatus.targetInnings,
+          over: predictionStatus.targetOver,
+          bucket: selectedBucket
+        })
+      }
+    );
+
+    const data = await response.json();
+
+    if (!response.ok) {
+      throw new Error(data.error || 'Prediction failed.');
+    }
+
+    await loadPredictionStatus();
+    await loadLeaderboard();
+
+  } catch (e) {
+    setPredictionError(e.message);
+    await loadPredictionStatus();
+  } finally {
+    setPredictionLoading(false);
+  }
+}
+
 
   const predictionLocked =
     Boolean(predictionStatus?.prediction);
@@ -567,12 +546,14 @@ export default function Dashboard() {
 
           <div>
             <small>PARTNERSHIP</small>
-            <strong>—</strong>
+            <strong>{score.partnership ?? 0} runs</strong>
           </div>
 
           <div>
-            <small>REQUIRED</small>
-            <strong>—</strong>
+            <small>REQUIRED RUN RATE</small>
+            <strong>
+                {score.requiredRunRate == null ? '—' : Number(score.requiredRunRate).toFixed(2)}
+            </strong>
           </div>
         </div>
       </section>
@@ -588,9 +569,7 @@ export default function Dashboard() {
           <span className="subtle">LATEST FIRST</span>
         </div>
 
-        {error && (
-          <div className="notice">{error}</div>
-        )}
+        {error && <div className="notice">{error}</div>}
 
         {balls.length === 0 ? (
           <div className="empty">
@@ -619,9 +598,7 @@ export default function Dashboard() {
                 <span className="ball-detail">
                   {ball.wicket
                     ? 'Wicket!'
-                    : `${ball.runs} run${
-                        ball.runs === 1 ? '' : 's'
-                      }`}
+                    : `${ball.runs} run${ball.runs === 1 ? '' : 's'}`}
                 </span>
 
                 <strong className="ball-total">
@@ -651,10 +628,7 @@ export default function Dashboard() {
             </p>
           ) : (
             commentary.map(item => (
-              <div
-                className="commentary-item"
-                key={item.seq}
-              >
+              <div className="commentary-item" key={item.seq}>
                 <span className="commentary-seq">
                   #{item.seq}
                 </span>
@@ -681,11 +655,14 @@ export default function Dashboard() {
           <>
             <div className="prediction-over">
               <div>
-  <small>PREDICT THE RUNS IN</small>
-  <h3>
-    Innings {predictionStatus.targetInnings || 1} · Over {predictionStatus.targetOver + 1}
-  </h3>
-</div>
+                <small>PREDICT THE RUNS IN</small>
+
+                <h3>
+                  Innings {predictionStatus.targetInnings || 1}
+                  {' · '}
+                  Over {predictionStatus.targetOver + 1}
+                </h3>
+              </div>
 
               <div className="prediction-icon">🏏</div>
             </div>
@@ -700,16 +677,10 @@ export default function Dashboard() {
                   key={bucket.id}
                   type="button"
                   className={`bucket-button ${
-                    selectedBucket === bucket.id
-                      ? 'selected'
-                      : ''
+                    selectedBucket === bucket.id ? 'selected' : ''
                   }`}
-                  disabled={
-                    predictionLocked || predictionLoading
-                  }
-                  onClick={() =>
-                    setSelectedBucket(bucket.id)
-                  }
+                  disabled={predictionLocked || predictionStatus.locked || predictionLoading}
+                  onClick={() => setSelectedBucket(bucket.id)}
                 >
                   {bucket.label}
                 </button>
@@ -717,44 +688,39 @@ export default function Dashboard() {
             </div>
 
             {predictionLocked ? (
-              <div className="prediction-locked">
-                <Lock size={17} />
-                Prediction submitted: {predictionStatus.prediction.bucketId}
+              <div>
+                <div className="prediction-locked">
+                  <Lock size={17} />
+                  Prediction submitted: {predictionStatus.prediction.bucketId}
+                </div>
+
+                <p className="prediction-success" role="status" aria-live="polite">
+                  🎉 Your prediction has been submitted successfully!
+                </p>
               </div>
+            ) : predictionStatus.locked ? (
+              <p className="prediction-locked">
+                <Lock size={17} />
+                Predictions are closed. This over has already started.
+              </p>
             ) : (
               <button
                 className="prediction-submit"
                 onClick={submitPrediction}
-                disabled={
-                  !selectedBucket || predictionLoading
-                }
+                disabled={!selectedBucket || predictionLoading}
               >
-                {predictionLoading
-                  ? 'Submitting...'
-                  : 'Submit Prediction →'}
+                {predictionLoading ? 'Submitting...' : 'Submit Prediction →'}
               </button>
             )}
 
-            {predictionMessage && (
-              <p className="prediction-success">
-                {predictionMessage}
-              </p>
-            )}
-
             {predictionError && (
-              <p className="prediction-error">
+              <p className="prediction-error" role="alert">
                 {predictionError}
               </p>
             )}
-
-            <p className="prediction-rules">
-              Exact bucket: 10 points · Adjacent bucket: 3 points
-            </p>
           </>
         ) : (
-          <div className="empty">
-            Loading prediction details...
-          </div>
+          <p>Loading prediction details...</p>
         )}
       </section>
 
@@ -770,9 +736,7 @@ export default function Dashboard() {
         </div>
 
         {leaderboardError && (
-          <div className="notice">
-            {leaderboardError}
-          </div>
+          <div className="notice">{leaderboardError}</div>
         )}
 
         {leaderboard.length === 0 ? (
@@ -782,10 +746,7 @@ export default function Dashboard() {
         ) : (
           <div className="leaderboard-list">
             {leaderboard.map((fan, index) => (
-              <div
-                className="leaderboard-row"
-                key={fan.userId}
-              >
+              <div className="leaderboard-row" key={fan.userId}>
                 <span className="leader-rank">
                   {index === 0
                     ? '🥇'
@@ -798,9 +759,7 @@ export default function Dashboard() {
 
                 <div className="leader-user">
                   <strong>{fan.name}</strong>
-                  <small>
-                    {fan.predictions} predictions
-                  </small>
+                  <small>{fan.predictions} predictions</small>
                 </div>
 
                 <div className="leader-points">
@@ -833,16 +792,11 @@ export default function Dashboard() {
             <div className="chat-empty">
               <MessageCircle size={30} />
               <p>No messages yet.</p>
-              <span>
-                Be the first to start the conversation!
-              </span>
+              <span>Be the first to start the conversation!</span>
             </div>
           ) : (
             chatMessages.map(message => (
-              <div
-                className="chat-message"
-                key={message.id}
-              >
+              <div className="chat-message" key={message.id}>
                 <div className="chat-avatar">
                   {message.name?.charAt(0).toUpperCase() || 'F'}
                 </div>
@@ -852,9 +806,7 @@ export default function Dashboard() {
                     <strong>{message.name}</strong>
 
                     <small>
-                      {new Date(
-                        message.createdAt
-                      ).toLocaleTimeString([], {
+                      {new Date(message.createdAt).toLocaleTimeString([], {
                         hour: '2-digit',
                         minute: '2-digit'
                       })}
@@ -872,10 +824,7 @@ export default function Dashboard() {
           <p className="chat-error">{chatError}</p>
         )}
 
-        <form
-          className="chat-form"
-          onSubmit={sendChatMessage}
-        >
+        <form className="chat-form" onSubmit={sendChatMessage}>
           <input
             type="text"
             placeholder="Type your message..."
@@ -887,9 +836,7 @@ export default function Dashboard() {
 
           <button
             type="submit"
-            disabled={
-              chatLoading || !chatInput.trim()
-            }
+            disabled={chatLoading || !chatInput.trim()}
           >
             {chatLoading ? 'Sending...' : 'Send'}
           </button>
@@ -915,10 +862,7 @@ export default function Dashboard() {
           Have a question about the live match? Ask our AI assistant!
         </p>
 
-        <form
-          className="ask-form"
-          onSubmit={askMatch}
-        >
+        <form className="ask-form" onSubmit={askMatch}>
           <input
             type="text"
             placeholder="e.g. What is the current score?"
@@ -936,9 +880,7 @@ export default function Dashboard() {
           </button>
         </form>
 
-        {askError && (
-          <p className="ask-error">{askError}</p>
-        )}
+        {askError && <p className="ask-error">{askError}</p>}
 
         {answer && (
           <div className="ask-answer">

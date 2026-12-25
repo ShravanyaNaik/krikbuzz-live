@@ -2,33 +2,83 @@
 import { GoogleGenAI } from '@google/genai';
 
 if (!process.env.GEMINI_API_KEY) {
-  throw new Error('GEMINI_API_KEY is missing from server/.env');
+  throw new Error('GEMINI_API_KEY is missing. Check your .env file.');
 }
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY
 });
 
+let quotaExceeded = false;
+
+const QUOTA_MESSAGE =
+  'Our AI assistant has temporarily reached its daily usage limit. Please try again later.';
+
+const UNAVAILABLE_MESSAGE =
+  'Our AI assistant is temporarily unavailable. Please try again later.';
+
+const sleep = ms =>
+  new Promise(resolve => setTimeout(resolve, ms));
+
 export async function askGemini(question, matchContext) {
+  if (quotaExceeded) {
+    return QUOTA_MESSAGE;
+  }
+
+  if (!question || typeof question !== 'string' || !question.trim()) {
+    return 'Please enter a question about the match.';
+  }
+
   const prompt = `
-You are Krikbuzz Live, a friendly cricket match assistant.
+You are Krikbuzz AI, a cricket match assistant.
 
-Answer the user's question using ONLY the match information below.
-Do not invent scores, players, events or statistics.
-If the information is insufficient, clearly say so.
-Keep answers concise and easy to understand.
+Rules:
+- Answer using ONLY the supplied match data.
+- Never invent scores, players, statistics or events.
+- Do not assume missing information.
+- If information is unavailable, say so clearly.
+- Keep answers clear and concise.
 
-LIVE MATCH DATA:
-${JSON.stringify(matchContext, null, 2)}
+Match data:
+${JSON.stringify(matchContext)}
 
-USER QUESTION:
-${question}
+User question:
+${question.trim()}
 `;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-3.8-flash',
-    contents: prompt
-  });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-3.8-flash',
+        contents: prompt
+      });
 
-  return response.text || 'Sorry, I could not generate an answer.';
+      return response.text?.trim() ||
+        'Sorry, I could not generate an answer.';
+
+    } catch (error) {
+      const status = Number(error.status || error.code);
+      const message = String(error.message || '');
+
+      if (
+        status === 429 ||
+        message.includes('RESOURCE_EXHAUSTED')
+      ) {
+        console.error('Gemini daily quota exhausted.');
+        quotaExceeded = true;
+        return QUOTA_MESSAGE;
+      }
+
+      if (status === 503 && attempt === 0) {
+        console.log('Gemini temporarily unavailable. Retrying once...');
+        await sleep(2000);
+        continue;
+      }
+
+      console.error('Gemini API error:', message);
+      return UNAVAILABLE_MESSAGE;
+    }
+  }
+
+  return UNAVAILABLE_MESSAGE;
 }

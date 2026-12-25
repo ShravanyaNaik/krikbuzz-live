@@ -21,26 +21,72 @@ let totalRuns = 0;
 let wickets = 0;
 let legalBalls = 0;
 
+let partnershipRuns = 0;
+let targetRuns = null;
+
 function inningsCompleted() {
-  return wickets >= MAX_WICKETS || legalBalls >= MAX_OVERS * 6;
+  const allOut = wickets >= MAX_WICKETS;
+  const oversCompleted = legalBalls >= MAX_OVERS * 6;
+  const targetReached =
+    innings === 2 &&
+    targetRuns !== null &&
+    totalRuns >= targetRuns;
+
+  return allOut || oversCompleted || targetReached;
 }
 
 function startNextInnings() {
-  innings = innings >= 2 ? 1 : innings + 1;
+  if (innings === 1) {
+    // The second innings must score one more run to win.
+    targetRuns = totalRuns + 1;
+    innings = 2;
+  } else {
+    // Start a fresh demo match after the second innings.
+    innings = 1;
+    targetRuns = null;
+  }
+
   totalRuns = 0;
   wickets = 0;
   legalBalls = 0;
+  partnershipRuns = 0;
 }
 
 export function getScore() {
+  const overs = `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
+
+  const runRate = legalBalls
+    ? Number((totalRuns / (legalBalls / 6)).toFixed(2))
+    : 0;
+
+  let runsRequired = null;
+  let ballsRemaining = null;
+  let requiredRunRate = null;
+
+  if (innings === 2 && targetRuns !== null) {
+    runsRequired = Math.max(0, targetRuns - totalRuns);
+    ballsRemaining = Math.max(0, MAX_OVERS * 6 - legalBalls);
+
+    if (runsRequired === 0) {
+      requiredRunRate = 0;
+    } else if (ballsRemaining > 0) {
+      requiredRunRate = Number(
+        (runsRequired / (ballsRemaining / 6)).toFixed(2)
+      );
+    }
+  }
+
   return {
     innings,
     runs: totalRuns,
     wickets,
-    overs: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
-    runRate: legalBalls
-      ? Number((totalRuns / (legalBalls / 6)).toFixed(2))
-      : 0
+    overs,
+    runRate,
+    partnership: partnershipRuns,
+    target: innings === 2 ? targetRuns : null,
+    runsRequired,
+    ballsRemaining,
+    requiredRunRate
   };
 }
 
@@ -49,7 +95,7 @@ export function getBalls(since = 0) {
 }
 
 export function makeBall() {
-  // Start a fresh innings when the previous one is complete.
+  // Complete the previous innings before generating another delivery.
   if (inningsCompleted()) {
     startNextInnings();
   }
@@ -59,10 +105,13 @@ export function makeBall() {
   ];
 
   sequence++;
+
   totalRuns += outcome.runs;
+  partnershipRuns += outcome.runs;
 
   if (outcome.wicket) {
     wickets++;
+    partnershipRuns = 0;
   }
 
   if (outcome.legal) {
@@ -99,13 +148,46 @@ export function restoreSequence() {
 
   if (!db.balls.length) return;
 
-  const last = db.balls[db.balls.length - 1];
+  const sortedBalls = [...db.balls].sort(
+    (a, b) => a.seq - b.seq
+  );
+
+  const last = sortedBalls[sortedBalls.length - 1];
 
   sequence = last.seq;
   innings = last.innings || 1;
-  totalRuns = last.score.runs;
-  wickets = last.score.wickets;
+  totalRuns = Number(last.score.runs || 0);
+  wickets = Number(last.score.wickets || 0);
 
   const [overs, balls] = last.score.overs.split('.').map(Number);
   legalBalls = overs * 6 + balls;
+
+  if (innings === 2) {
+    const firstInningsBalls = sortedBalls.filter(
+      ball => ball.innings === 1
+    );
+
+    if (firstInningsBalls.length > 0) {
+      const firstInningsLastBall =
+        firstInningsBalls[firstInningsBalls.length - 1];
+
+      targetRuns = Number(firstInningsLastBall.score.runs) + 1;
+    }
+  } else {
+    targetRuns = null;
+  }
+
+  const currentInningsBalls = sortedBalls.filter(
+    ball => ball.innings === innings
+  );
+
+  partnershipRuns = 0;
+
+  for (const ball of currentInningsBalls) {
+    if (ball.wicket) {
+      partnershipRuns = 0;
+    } else {
+      partnershipRuns += Number(ball.runs || 0);
+    }
+  }
 }
