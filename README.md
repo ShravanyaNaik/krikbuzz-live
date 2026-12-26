@@ -1,17 +1,26 @@
-# Krikbuzz Live 🏏
 
-A real-time cricket match centre built with React, Node.js, Express and WebSockets, featuring live score updates, ball-by-ball commentary, match predictions, leaderboard, fan chat and an AI-powered match assistant.
+# Krikbuzz Live
+
+A mobile-first, real-time cricket match centre built with React, Node.js, Express, WebSockets and Neon PostgreSQL. It provides live score updates, ball-by-ball commentary, match predictions, a leaderboard, fan chat and an AI-powered match assistant.
+
+## Live Deployment
+
+- **Frontend:** https://krikbuzz-live-ruddy-phi.vercel.app
+- **Backend API:** https://krikbuzz-live-api-2ezq.onrender.com
+- **Health Check:** https://krikbuzz-live-api-2ezq.onrender.com/api/health
+- **GitHub Repository:** https://github.com/ShravanyaNaik/krikbuzz-live
 
 ## Features
 
 - **Live Scoreboard:** Displays runs, wickets, overs, run rate and partnership.
-- **Ball-by-Ball Feed:** Updates automatically as deliveries are generated.
-- **Real-Time Updates:** WebSockets deliver live match events and support reconnection.
-- **User Authentication:** Signup, login and role-based access for fans and admins.
+- **Ball-by-Ball Feed:** Automatically receives match delivery updates.
+- **Real-Time Updates:** WebSockets broadcast live match events and support reconnecting clients.
+- **User Authentication:** Signup, login, password hashing and role-based authorization.
 - **Match Predictions:** Predict runs per over using three scoring buckets.
-- **Leaderboard:** Awards 10 points for exact predictions and 3 points for adjacent predictions.
+- **Prediction Scoring:** 10 points for an exact prediction and 3 points for an adjacent prediction.
+- **Leaderboard:** Displays accumulated prediction scores.
 - **Fan Chat:** Real-time messaging with keyword-based moderation and rate limiting.
-- **Ask the Match:** Gemini-powered assistant that answers questions using supplied match data.
+- **Ask the Match:** Gemini-powered assistant that answers questions using supplied match context.
 - **Admin Controls:** Protected match simulation endpoint.
 
 ## Technology Stack
@@ -21,16 +30,31 @@ A real-time cricket match centre built with React, Node.js, Express and WebSocke
 | Frontend | React.js, Vite |
 | Backend | Node.js, Express.js |
 | Real-time communication | WebSockets (`ws`) |
+| Database | Neon PostgreSQL |
+| Database driver | Node.js `pg` |
 | Authentication | JWT, bcryptjs |
-| Database | JSON file-based storage |
 | AI integration | Google Gemini API |
 | Styling | CSS |
+| Deployment | Vercel (frontend), Render (backend) |
+
+## Architecture
+
+The application follows a client-server architecture.
+
+- React communicates with the backend through REST APIs.
+- WebSockets provide real-time match updates.
+- Express handles authentication, match operations, predictions, chat and AI requests.
+- Neon PostgreSQL stores users, ball records, predictions and chat messages.
+- Google Gemini powers the Ask the Match feature.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for more details.
 
 ## Requirements
 
-- Node.js 20+
+- Node.js 20 or later
 - npm
-- Gemini API key
+- Neon PostgreSQL database
+- Google Gemini API key
 
 ## Run Locally
 
@@ -41,77 +65,145 @@ git clone https://github.com/ShravanyaNaik/krikbuzz-live.git
 cd krikbuzz-live
 ```
 
-### 2. Start the backend
+### 2. Configure the backend
 
 ```bash
 cd server
 npm install
 ```
 
-Create a `.env` file using `.env.example` and configure:
+Create a `.env` file in the `server` directory using the root `server/.env.example` template.
+
+Configure these variables:
 
 ```env
+PORT=4000
+DATABASE_URL=your_neon_postgresql_connection_string
+JWT_SECRET=your_long_random_secret
 GEMINI_API_KEY=your_gemini_api_key
-JWT_SECRET=your_secret_value
+CLIENT_ORIGIN=http://localhost:5173
 ```
 
-Start the API:
+Do not commit your actual `.env` file or secrets.
+
+### 3. Start the backend
 
 ```bash
 npm run dev
 ```
 
-API: http://localhost:4000
+The API runs at:
 
-Health check: http://localhost:4000/api/health
+`http://localhost:4000`
 
-### 3. Start the frontend
+Health check:
+
+`http://localhost:4000/api/health`
+
+### 4. Start the frontend
 
 Open another terminal:
 
 ```bash
 cd client
 npm install
+```
+
+Create a `client/.env` file containing:
+
+```env
+VITE_API_URL=http://localhost:4000
+```
+
+Start the frontend:
+
+```bash
 npm run dev
 ```
 
-Open the Vite URL, usually http://localhost:5173.
+Open the Vite development URL, usually:
+
+`http://localhost:5173`
 
 ## API Endpoints
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| GET | `/api/health` | Health check |
-| POST | `/api/auth/signup` | Register user |
-| POST | `/api/auth/login` | Login |
-| GET | `/api/matches` | Get matches |
-| GET | `/api/matches/:id/balls` | Get ball history |
-| POST | `/api/matches/:id/predictions` | Submit prediction |
-| GET | `/api/matches/:id/leaderboard` | Get leaderboard |
-| POST | `/api/matches/:id/chat` | Send chat message |
+| GET | `/api/health` | API health check |
+| POST | `/api/auth/signup` | Register a user |
+| POST | `/api/auth/login` | Authenticate a user |
+| GET | `/api/matches` | Retrieve matches |
+| GET | `/api/matches/:id/balls?since=<seq>` | Retrieve ball history |
+| POST | `/api/matches/:id/predictions` | Submit a prediction |
+| GET | `/api/matches/:id/leaderboard` | Retrieve leaderboard |
+| POST | `/api/matches/:id/chat` | Send a chat message |
 | POST | `/api/matches/:id/ask` | Ask the AI assistant |
 | POST | `/api/matches/:id/simulate` | Admin match simulation |
 
-WebSocket endpoint:
+### WebSocket
+
+Connection endpoint:
 
 `/ws?matchId=demo&since=<seq>`
 
-## Current Implementation Notes
+The sequence number supports replaying missed ball events after reconnection.
 
-- The demo match runs automatically.
-- Match data is stored in a local JSON file.
-- Chat moderation currently uses keyword filtering, not an LLM moderation model.
-- Ball commentary currently uses rule-based generation, not an LLM call for every delivery.
-- Ask the Match uses the Google Gemini API and depends on API availability and quota.
-- Production deployment requires appropriate persistent storage and environment configuration.
+## Database and Persistence
+
+The production backend uses Neon PostgreSQL.
+
+The application uses the following database tables:
+
+- `users` — user accounts, password hashes and roles.
+- `balls` — ball-by-ball match records, sequence numbers and score information.
+- `predictions` — user predictions and scoring results.
+- `chat_messages` — fan chat messages.
+
+The backend uses the `pg` connection pool to communicate with PostgreSQL.
+
+The match state is reconstructed from persisted ball history when the backend starts.
+
+A migration script is included at:
+
+`server/scripts/migrate-json-to-neon.js`
+
+## AI Implementation
+
+- **Ask the Match:** Uses Google Gemini API with supplied match context.
+- **Ball Commentary:** Currently uses rule-based generation.
+- **Chat Moderation:** Currently uses keyword-based filtering rather than an LLM moderation model.
+
+AI-generated commentary for every delivery and LLM-based chat moderation are not currently implemented.
+
+Gemini availability and API quota can affect AI assistant responses.
 
 ## Security
 
-- Environment variables and secrets must not be committed.
-- Passwords are hashed before storage.
-- Protected endpoints use JWT authentication.
-- Admin operations require admin authorization.
+- Passwords are hashed using bcryptjs.
+- JWT is used for authenticated sessions.
+- Protected admin operations use server-side role verification.
+- Chat messages undergo validation and rate limiting.
+- Environment variables are used for sensitive configuration.
+- Secrets must never be committed to GitHub.
 
-## Repository
+## Testing
 
-https://github.com/ShravanyaNaik/krikbuzz-live
+Users can create an account through the signup page and log in to access the match centre.
+
+The deployed application has been manually checked for login, live score updates, predictions, chat, leaderboard loading and mobile layout.
+
+## Deployment
+
+- Frontend is deployed on Vercel.
+- Backend is deployed on Render.
+- PostgreSQL database is hosted on Neon.
+
+The Render free instance may spin down after inactivity, which can cause a delay on the first request.
+
+## Future Improvements
+
+- LLM-based chat moderation.
+- AI-generated commentary for every delivery.
+- Redis pub/sub for multi-instance WebSocket broadcasting.
+- Improved AI match summaries.
+- Production monitoring and error logging.
