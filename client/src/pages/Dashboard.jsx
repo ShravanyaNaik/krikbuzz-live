@@ -81,20 +81,12 @@ export default function Dashboard() {
       );
 
       const data = await response.json();
-      console.log('Prediction response:', response.status, data);
 
       if (!response.ok) {
         throw new Error(data.error || 'Could not load predictions.');
       }
 
       setPredictionStatus(data);
-
-      if (data.prediction) {
-        setSelectedBucket(data.prediction.bucketId);
-      } else if (!data.locked) {
-        setSelectedBucket('');
-      }
-
       setPredictionError('');
     } catch (e) {
       setPredictionError(e.message);
@@ -104,10 +96,7 @@ export default function Dashboard() {
   // LOAD LEADERBOARD
   async function loadLeaderboard() {
     try {
-      const response = await fetch(
-        `${API}/api/matches/demo/leaderboard`
-      );
-
+      const response = await fetch(`${API}/api/leaderboard`);
       const data = await response.json();
 
       if (!response.ok) {
@@ -208,7 +197,6 @@ export default function Dashboard() {
           setBalls(previous =>
             [message, ...previous].slice(0, 20)
           );
-
         } catch (e) {
           console.error('WebSocket message error:', e);
         }
@@ -219,7 +207,6 @@ export default function Dashboard() {
 
         if (!stopped) {
           setError('Connection lost. Reconnecting...');
-
           reconnectTimer = setTimeout(connectSocket, 3000);
         }
       };
@@ -264,7 +251,6 @@ export default function Dashboard() {
         }
 
         connectSocket();
-
       } catch (e) {
         setError(e.message);
 
@@ -308,6 +294,15 @@ export default function Dashboard() {
     };
   }, []);
 
+  // RESET PREDICTION SELECTION WHEN TARGET OVER CHANGES
+  useEffect(() => {
+    setSelectedBucket('');
+    setPredictionError('');
+  }, [
+    predictionStatus?.targetInnings,
+    predictionStatus?.targetOver
+  ]);
+
   // LOAD CHAT
   useEffect(() => {
     loadChat();
@@ -332,8 +327,8 @@ export default function Dashboard() {
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
-            text: chatInput.trim()
-        })
+            message: chatInput.trim()
+          })
         }
       );
 
@@ -345,7 +340,6 @@ export default function Dashboard() {
 
       setChatInput('');
       await loadChat();
-
     } catch (e) {
       setChatError(e.message);
     } finally {
@@ -385,7 +379,6 @@ export default function Dashboard() {
       }
 
       setAnswer(data.answer);
-
     } catch (e) {
       setAskError(e.message);
     } finally {
@@ -394,58 +387,58 @@ export default function Dashboard() {
   }
 
   // SUBMIT PREDICTION
-
-async function submitPrediction() {
-  if (!selectedBucket) {
-    setPredictionError('Please select a run bucket first.');
-    return;
-  }
-
-  if (!predictionStatus || predictionStatus.locked || predictionStatus.prediction) {
-    setPredictionError('Predictions are closed for this over.');
-    return;
-  }
-
-  setPredictionLoading(true);
-  setPredictionError('');
-
-  try {
-    const response = await fetch(
-      `${API}/api/matches/demo/predictions`,
-      {
-        method: 'POST',
-        headers: {
-          ...authHeaders,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          innings: predictionStatus.targetInnings,
-          over: predictionStatus.targetOver,
-          bucket: selectedBucket
-        })
-      }
-    );
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(data.error || 'Prediction failed.');
+  async function submitPrediction() {
+    if (!selectedBucket) {
+      setPredictionError('Please select a run bucket first.');
+      return;
     }
 
-    await loadPredictionStatus();
-    await loadLeaderboard();
+    if (
+      !predictionStatus ||
+      predictionStatus.locked ||
+      predictionStatus.prediction
+    ) {
+      setPredictionError('Predictions are closed for this over.');
+      return;
+    }
 
-  } catch (e) {
-    setPredictionError(e.message);
-    await loadPredictionStatus();
-  } finally {
-    setPredictionLoading(false);
+    setPredictionLoading(true);
+    setPredictionError('');
+
+    try {
+      const response = await fetch(
+        `${API}/api/matches/demo/predictions`,
+        {
+          method: 'POST',
+          headers: {
+            ...authHeaders,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            bucketId: selectedBucket
+          })
+        }
+      );
+
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.error || 'Prediction failed.');
+      }
+
+      await loadPredictionStatus();
+      await loadLeaderboard();
+    } catch (e) {
+      setPredictionError(e.message);
+      await loadPredictionStatus();
+    } finally {
+      setPredictionLoading(false);
+    }
   }
-}
 
-
-  const predictionLocked =
-    Boolean(predictionStatus?.prediction);
+  const predictionLocked = Boolean(
+    predictionStatus?.prediction
+  );
 
   // DASHBOARD UI
   return (
@@ -552,7 +545,9 @@ async function submitPrediction() {
           <div>
             <small>REQUIRED RUN RATE</small>
             <strong>
-                {score.requiredRunRate == null ? '—' : Number(score.requiredRunRate).toFixed(2)}
+              {score.requiredRunRate == null
+                ? '—'
+                : Number(score.requiredRunRate).toFixed(2)}
             </strong>
           </div>
         </div>
@@ -679,7 +674,11 @@ async function submitPrediction() {
                   className={`bucket-button ${
                     selectedBucket === bucket.id ? 'selected' : ''
                   }`}
-                  disabled={predictionLocked || predictionStatus.locked || predictionLoading}
+                  disabled={
+                    predictionLocked ||
+                    predictionStatus.locked ||
+                    predictionLoading
+                  }
                   onClick={() => setSelectedBucket(bucket.id)}
                 >
                   {bucket.label}
@@ -694,23 +693,33 @@ async function submitPrediction() {
                   Prediction submitted: {predictionStatus.prediction.bucketId}
                 </div>
 
-                <p className="prediction-success" role="status" aria-live="polite">
+                <p className="prediction-success">
                   🎉 Your prediction has been submitted successfully!
                 </p>
               </div>
             ) : predictionStatus.locked ? (
               <p className="prediction-locked">
                 <Lock size={17} />
-                Predictions are closed. This over has already started.
+                The prediction window is currently closed. Wait for the next available window.
               </p>
             ) : (
-              <button
-                className="prediction-submit"
-                onClick={submitPrediction}
-                disabled={!selectedBucket || predictionLoading}
-              >
-                {predictionLoading ? 'Submitting...' : 'Submit Prediction →'}
-              </button>
+              <>
+                <p className="prediction-success">
+                  <Target size={16} />
+                  Prediction window is open!
+                  {` ${predictionStatus.windowSecondsRemaining} seconds remaining.`}
+                </p>
+
+                <button
+                  className="prediction-submit"
+                  onClick={submitPrediction}
+                  disabled={!selectedBucket || predictionLoading}
+                >
+                  {predictionLoading
+                    ? 'Submitting...'
+                    : 'Submit Prediction →'}
+                </button>
+              </>
             )}
 
             {predictionError && (

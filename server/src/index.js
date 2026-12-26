@@ -4,12 +4,14 @@ import express from 'express';
 import cors from 'cors';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { createServer } from 'node:http';
 
 import { askGemini } from '../ai.js';
-import { readDb, writeDb, nextUserId } from './db.js';
+import { query, testDatabaseConnection } from './db.js';
 import { requireAuth, requireAdmin } from './auth.js';
+
 import {
   getScore,
   getBalls,
@@ -17,12 +19,25 @@ import {
   restoreSequence
 } from './match.js';
 
+// ==========================================
+// ENVIRONMENT
+// ==========================================
+
 if (!process.env.JWT_SECRET) {
   throw new Error('JWT_SECRET is missing. Check your .env file.');
 }
 
+const PORT = Number(process.env.PORT) || 4000;
+const SIMULATOR_INTERVAL = 5000;
+const PREDICTION_WINDOW_DURATION = 15000;
+
 const app = express();
 const httpServer = createServer(app);
+const wss = new WebSocketServer({ noServer: true });
+
+// ==========================================
+// MIDDLEWARE
+// ==========================================
 
 app.set('etag', false);
 
@@ -49,14 +64,15 @@ const RUN_BUCKETS = [
   { id: '11+', label: '11+ runs', min: 11, max: Infinity }
 ];
 
-const chatRateLimits = new Map();
+const blockedWords = [
+  'idiot',
+  'stupid',
+  'moron'
+];
+
 const clients = new Set();
 
-const wss = new WebSocketServer({ noServer: true });
-
 let simulatorTimer = null;
-
-// This is open only during the 15-second prediction window.
 let activePredictionWindow = null;
 
 // ==========================================
@@ -69,50 +85,122 @@ function getBucket(runs) {
   );
 }
 
-function getLatestBall() {
-  const balls = readDb().balls
-    .filter(ball => ball.matchId === 'demo')
-    .sort((a, b) => b.seq - a.seq);
+function containsAbuse(message) {
+  const normalized = message.toLowerCase();
 
-  return balls[0] || null;
+  return blockedWords.some(word =>
+    new RegExp(`\\b${word}\\b`, 'i').test(normalized)
+  );
 }
 
-// Finds the next over that will be played.
-// It does NOT mean that predictions are currently open.
-function getTargetOver() {
-  // During the prediction window, use its exact target.
-  if (activePredictionWindow?.open) {
+async function getLatestBall() {
+  const result = await query(
+    `SELECT *
+     FROM balls
+     WHERE match_id = $1
+     ORDER BY seq DESC
+     LIMIT 1`,
+    ['demo']
+  );
+
+  if (!result.rows.length) return null;
+
+  const row = result.rows[0];
+
+  return {
+    ...row.data,
+    seq: Number(row.seq),
+    matchId: row.match_id,
+    innings: row.innings,
+    over: row.over_number,
+    ballInOver: row.ball_in_over,
+    runs: row.runs,
+    wicket: row.wicket,
+    legal: row.legal,
+    label: row.label,
+    score: row.score,
+    createdAt: row.created_at.toISOString()
+  };
+}
+
+function isInningsFinished(ball) {
+  const completedOvers = Number(
+    ball.score.overs.split('.')[0]
+  );
+
+  return (
+    ball.score.wickets >= 10 ||
+    completedOvers >= 20 ||
+    (
+      ball.innings === 2 &&
+      ball.score.target !== null &&
+      ball.score.runs >= ball.score.target
+    )
+  );
+}
+
+function getNextTargetAfterBall(ball) {
+  if (isInningsFinished(ball)) {
+    return {
+      innings: ball.innings === 1 ? 2 : 1,
+      over: 0
+    };
+  }
+
+  return {
+    innings: ball.innings,
+    over: ball.over + 1
+  };
+}
+
+function openPredictionWindow(
+  ball,
+  duration = PREDICTION_WINDOW_DURATION
+) {
+  const target = getNextTargetAfterBall(ball);
+
+  activePredictionWindow = {
+    open: true,
+    innings: target.innings,
+    over: target.over,
+    expiresAt: Date.now() + duration
+  };
+
+  console.log(
+    `Prediction window opened: Innings ${target.innings}, Over ${target.over + 1} (${Math.ceil(duration / 1000)} seconds)`
+  );
+}
+
+function isPredictionWindowOpen(target) {
+  return (
+    activePredictionWindow?.open === true &&
+    Date.now() < activePredictionWindow.expiresAt &&
+    activePredictionWindow.innings === target.innings &&
+    activePredictionWindow.over === target.over
+  );
+}
+
+async function getTargetOver() {
+  if (
+    activePredictionWindow?.open &&
+    Date.now() < activePredictionWindow.expiresAt
+  ) {
     return {
       innings: activePredictionWindow.innings,
       over: activePredictionWindow.over
     };
   }
 
-  const lastBall = getLatestBall();
+  const lastBall = await getLatestBall();
 
   if (!lastBall) {
-    return { innings: 1, over: 0 };
-  }
-
-  const completedOvers = Number(
-    lastBall.score.overs.split('.')[0]
-  );
-
-  const inningsFinished =
-    lastBall.score.wickets >= 10 ||
-    completedOvers >= 20;
-
-  if (inningsFinished) {
     return {
-      innings: lastBall.innings === 1 ? 2 : 1,
+      innings: 1,
       over: 0
     };
   }
 
-  return {
-    innings: lastBall.innings || 1,
-    over: lastBall.over + 1
-  };
+  return getNextTargetAfterBall(lastBall);
 }
 
 function broadcast(message) {
@@ -129,43 +217,18 @@ function broadcast(message) {
 // PREDICTION SCORING
 // ==========================================
 
-function scoreCompletedOver(innings, over) {
-  const db = readDb();
+async function scoreCompletedOver(innings, over) {
+  const result = await query(
+    `SELECT runs, legal
+     FROM balls
+     WHERE match_id = $1
+       AND innings = $2
+       AND over_number = $3
+     ORDER BY seq ASC`,
+    ['demo', innings, over]
+  );
 
-  const sortedBalls = db.balls
-    .filter(ball => ball.matchId === 'demo')
-    .sort((a, b) => a.seq - b.seq);
-
-  // Use only the latest occurrence of this over.
-  // This prevents old simulator cycles from being mixed in.
-  let lastIndex = sortedBalls.length - 1;
-
-  while (
-    lastIndex >= 0 &&
-    !(
-      sortedBalls[lastIndex].innings === innings &&
-      sortedBalls[lastIndex].over === over
-    )
-  ) {
-    lastIndex--;
-  }
-
-  if (lastIndex < 0) return;
-
-  const overBalls = [];
-
-  for (let i = lastIndex; i >= 0; i--) {
-    const ball = sortedBalls[i];
-
-    if (
-      ball.innings !== innings ||
-      ball.over !== over
-    ) {
-      break;
-    }
-
-    overBalls.unshift(ball);
-  }
+  const overBalls = result.rows;
 
   const legalBallCount = overBalls.filter(
     ball => ball.legal
@@ -174,7 +237,7 @@ function scoreCompletedOver(innings, over) {
   if (legalBallCount < 6) return;
 
   const actualRuns = overBalls.reduce(
-    (total, ball) => total + ball.runs,
+    (total, ball) => total + Number(ball.runs),
     0
   );
 
@@ -182,52 +245,49 @@ function scoreCompletedOver(innings, over) {
 
   if (!actualBucket) return;
 
-  let changed = false;
+  const actualIndex = RUN_BUCKETS.findIndex(
+    bucket => bucket.id === actualBucket.id
+  );
 
-  for (const prediction of db.predictions) {
-    if (
-      prediction.matchId !== 'demo' ||
-      (prediction.innings || 1) !== innings ||
-      prediction.over !== over ||
-      prediction.scored
-    ) {
-      continue;
-    }
+  await query(
+    `UPDATE predictions
+     SET actual_runs = $1,
+         actual_bucket = $2,
+         points = CASE
+           WHEN bucket_id = $2 THEN 10
+           WHEN ABS(
+             CASE bucket_id
+               WHEN '0-5' THEN 0
+               WHEN '6-10' THEN 1
+               WHEN '11+' THEN 2
+             END - $3
+           ) = 1 THEN 3
+           ELSE 0
+         END,
+         scored = TRUE
+     WHERE match_id = $4
+       AND innings = $5
+       AND over_number = $6
+       AND scored = FALSE
+       AND bucket_id IN ('0-5', '6-10', '11+')`,
+    [
+      actualRuns,
+      actualBucket.id,
+      actualIndex,
+      'demo',
+      innings,
+      over
+    ]
+  );
 
-    const predictedIndex = RUN_BUCKETS.findIndex(
-      bucket => bucket.id === prediction.bucketId
-    );
-
-    const actualIndex = RUN_BUCKETS.findIndex(
-      bucket => bucket.id === actualBucket.id
-    );
-
-    if (predictedIndex < 0) continue;
-
-    const difference = Math.abs(
-      predictedIndex - actualIndex
-    );
-
-    prediction.actualRuns = actualRuns;
-    prediction.actualBucket = actualBucket.id;
-
-    prediction.points =
-      difference === 0 ? 10 :
-      difference === 1 ? 3 : 0;
-
-    prediction.scored = true;
-    changed = true;
-  }
-
-  if (changed) {
-    writeDb();
-  }
+  console.log(
+    `Predictions scored: Innings ${innings}, Over ${over + 1}, Runs ${actualRuns}`
+  );
 }
 
 // ==========================================
 // COMMENTARY
 // ==========================================
-
 
 function createCommentary(ball) {
   const runs = Number(ball.runs || 0);
@@ -265,14 +325,20 @@ function createCommentary(ball) {
 // CREATE AND BROADCAST A BALL
 // ==========================================
 
-function createAndBroadcastBall() {
-  // Close the prediction window before a delivery begins.
-  activePredictionWindow = null;
+async function createAndBroadcastBall() {
+  const ball = await makeBall();
 
-  const ball = makeBall();
+  const inningsFinished = isInningsFinished(ball);
 
   if (ball.legal && ball.ballInOver === 6) {
-    scoreCompletedOver(ball.innings, ball.over);
+    await scoreCompletedOver(ball.innings, ball.over);
+  }
+
+  if (
+    (ball.legal && ball.ballInOver === 6) ||
+    inningsFinished
+  ) {
+    openPredictionWindow(ball);
   }
 
   broadcast({
@@ -294,7 +360,9 @@ function createAndBroadcastBall() {
 // ==========================================
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok' });
+  res.json({
+    status: 'ok'
+  });
 });
 
 // ==========================================
@@ -318,33 +386,42 @@ app.post('/api/auth/signup', async (req, res) => {
     }
 
     const normalizedEmail = String(email).trim().toLowerCase();
+    const normalizedName = String(name).trim();
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    if (
+      !normalizedName ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)
+    ) {
       return res.status(400).json({
-        error: 'Please enter a valid email address.'
+        error: 'Please enter a valid name and email address.'
       });
     }
 
-    const db = readDb();
+    const passwordHash = await bcrypt.hash(password, 10);
 
-    if (db.users.some(
-      user => user.email.toLowerCase() === normalizedEmail
-    )) {
+    const result = await query(
+      `INSERT INTO users (email, name, password_hash, role)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (email) DO NOTHING
+       RETURNING id, email, name, role`,
+      [
+        normalizedEmail,
+        normalizedName,
+        passwordHash,
+        'fan'
+      ]
+    );
+
+    if (!result.rows.length) {
       return res.status(409).json({
         error: 'Email already registered.'
       });
     }
 
     const user = {
-      id: nextUserId(),
-      email: normalizedEmail,
-      name: String(name).trim(),
-      passwordHash: await bcrypt.hash(password, 10),
-      role: 'fan'
+      ...result.rows[0],
+      id: Number(result.rows[0].id)
     };
-
-    db.users.push(user);
-    writeDb();
 
     const token = jwt.sign(
       {
@@ -359,15 +436,12 @@ app.post('/api/auth/signup', async (req, res) => {
 
     return res.status(201).json({
       token,
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role
-      }
+      user
     });
+
   } catch (error) {
     console.error('Signup error:', error);
+
     return res.status(500).json({
       error: 'Unable to create account right now.'
     });
@@ -386,15 +460,21 @@ app.post('/api/auth/login', async (req, res) => {
       .trim()
       .toLowerCase();
 
-    const user = readDb().users.find(
-      u => u.email === normalizedEmail
+    const result = await query(
+      `SELECT id, email, name, password_hash, role
+       FROM users
+       WHERE email = $1
+       LIMIT 1`,
+      [normalizedEmail]
     );
+
+    const user = result.rows[0];
 
     if (
       !user ||
       !(await bcrypt.compare(
         typeof password === 'string' ? password : '',
-        user.passwordHash
+        user.password_hash
       ))
     ) {
       return res.status(401).json({
@@ -402,9 +482,11 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
+    const userId = Number(user.id);
+
     const token = jwt.sign(
       {
-        id: user.id,
+        id: userId,
         email: user.email,
         name: user.name,
         role: user.role
@@ -416,14 +498,16 @@ app.post('/api/auth/login', async (req, res) => {
     return res.json({
       token,
       user: {
-        id: user.id,
+        id: userId,
         email: user.email,
         name: user.name,
         role: user.role
       }
     });
+
   } catch (error) {
     console.error('Login error:', error);
+
     return res.status(500).json({
       error: 'Unable to log in right now.'
     });
@@ -442,9 +526,7 @@ app.post('/api/matches/:id/ask', requireAuth, async (req, res) => {
       });
     }
 
-    const question = String(
-      req.body?.question || ''
-    ).trim();
+    const question = String(req.body?.question || '').trim();
 
     if (!question) {
       return res.status(400).json({
@@ -458,11 +540,7 @@ app.post('/api/matches/:id/ask', requireAuth, async (req, res) => {
       });
     }
 
-    const db = readDb();
-
-    const balls = db.balls
-      .filter(ball => ball.matchId === 'demo')
-      .sort((a, b) => a.seq - b.seq);
+    const balls = await getBalls(0);
 
     const matchContext = {
       score: getScore(),
@@ -476,15 +554,13 @@ app.post('/api/matches/:id/ask', requireAuth, async (req, res) => {
       }))
     };
 
-    const answer = await askGemini(
-      question,
-      matchContext
-    );
+    const answer = await askGemini(question, matchContext);
 
     return res.json({
       question,
       answer
     });
+
   } catch (error) {
     console.error('Ask Match error:', error);
 
@@ -511,21 +587,30 @@ app.get('/api/matches', (_req, res) => {
 // BALL-BY-BALL FEED
 // ==========================================
 
-app.get('/api/matches/:id/balls', (req, res) => {
-  if (req.params.id !== 'demo') {
-    return res.status(404).json({
-      error: 'Match not found.'
+app.get('/api/matches/:id/balls', async (req, res) => {
+  try {
+    if (req.params.id !== 'demo') {
+      return res.status(404).json({
+        error: 'Match not found.'
+      });
+    }
+
+    const since = Math.max(
+      0,
+      Number(req.query.since) || 0
+    );
+
+    const balls = await getBalls(since);
+
+    return res.json({ balls });
+
+  } catch (error) {
+    console.error('Balls fetch error:', error);
+
+    return res.status(500).json({
+      error: 'Unable to fetch match balls.'
     });
   }
-
-  const since = Math.max(
-    0,
-    Number(req.query.since) || 0
-  );
-
-  return res.json({
-    balls: getBalls(since)
-  });
 });
 
 // ==========================================
@@ -535,41 +620,81 @@ app.get('/api/matches/:id/balls', (req, res) => {
 app.get(
   '/api/matches/:id/predictions/status',
   requireAuth,
-  (req, res) => {
-    if (req.params.id !== 'demo') {
-      return res.status(404).json({
-        error: 'Match not found.'
+  async (req, res) => {
+    try {
+      if (req.params.id !== 'demo') {
+        return res.status(404).json({
+          error: 'Match not found.'
+        });
+      }
+
+      const target = await getTargetOver();
+
+      // Only the active prediction window controls locking.
+      // Do not check historical balls here.
+      const windowOpen = isPredictionWindowOpen(target);
+      const locked = !windowOpen;
+
+      const predictionResult = await query(
+        `SELECT *
+         FROM predictions
+         WHERE user_id = $1
+           AND match_id = $2
+           AND innings = $3
+           AND over_number = $4
+         LIMIT 1`,
+        [
+          req.user.id,
+          'demo',
+          target.innings,
+          target.over
+        ]
+      );
+
+      const row = predictionResult.rows[0];
+
+      const prediction = row
+        ? {
+            ...row.data,
+            id: Number(row.id),
+            userId: Number(row.user_id),
+            matchId: row.match_id,
+            innings: row.innings,
+            over: row.over_number,
+            bucketId: row.bucket_id,
+            points: row.points,
+            scored: row.scored,
+            createdAt: row.created_at?.toISOString() ?? null
+          }
+        : null;
+
+      const windowSecondsRemaining = windowOpen
+        ? Math.max(
+            0,
+            Math.ceil(
+              (activePredictionWindow.expiresAt - Date.now()) / 1000
+            )
+          )
+        : 0;
+
+      return res.json({
+        targetInnings: target.innings,
+        targetOver: target.over,
+        locked,
+        windowSecondsRemaining,
+        buckets: RUN_BUCKETS.map(
+          ({ id, label }) => ({ id, label })
+        ),
+        prediction
+      });
+
+    } catch (error) {
+      console.error('Prediction status error:', error);
+
+      return res.status(500).json({
+        error: 'Unable to fetch prediction status.'
       });
     }
-
-    const db = readDb();
-    const target = getTargetOver();
-
-    // Predictions are open ONLY while the timer window is active.
-    const locked = !(
-      activePredictionWindow?.open &&
-      activePredictionWindow.innings === target.innings &&
-      activePredictionWindow.over === target.over
-    );
-
-    const myPrediction = db.predictions.find(
-      prediction =>
-        prediction.userId === req.user.id &&
-        prediction.matchId === 'demo' &&
-        (prediction.innings || 1) === target.innings &&
-        prediction.over === target.over
-    );
-
-    return res.json({
-      targetInnings: target.innings,
-      targetOver: target.over,
-      locked,
-      buckets: RUN_BUCKETS.map(({ id, label }) => ({
-        id,
-        label
-      })),
-      prediction: myPrediction || null
-    });
   }
 );
 
@@ -580,97 +705,92 @@ app.get(
 app.post(
   '/api/matches/:id/predictions',
   requireAuth,
-  (req, res) => {
-    if (req.params.id !== 'demo') {
-      return res.status(404).json({
-        error: 'Match not found.'
+  async (req, res) => {
+    try {
+      if (req.params.id !== 'demo') {
+        return res.status(404).json({
+          error: 'Match not found.'
+        });
+      }
+
+      const { bucketId } = req.body || {};
+
+      const bucket = RUN_BUCKETS.find(
+        item => item.id === bucketId
+      );
+
+      if (!bucket) {
+        return res.status(400).json({
+          error: 'Invalid prediction bucket.'
+        });
+      }
+
+      const target = await getTargetOver();
+
+      // A prediction can only be submitted during its active window.
+      const windowOpen = isPredictionWindowOpen(target);
+
+      if (!windowOpen) {
+        return res.status(409).json({
+          error: 'Predictions are currently closed.'
+        });
+      }
+
+      // No historical-ball EXISTS check here.
+      // The simulator waits until the prediction window expires.
+
+      const result = await query(
+        `INSERT INTO predictions (
+           user_id,
+           match_id,
+           innings,
+           over_number,
+           bucket_id,
+           scored,
+           created_at
+         )
+         VALUES ($1, $2, $3, $4, $5, FALSE, NOW())
+         ON CONFLICT (user_id, match_id, innings, over_number)
+         DO NOTHING
+         RETURNING *`,
+        [
+          req.user.id,
+          'demo',
+          target.innings,
+          target.over,
+          bucket.id
+        ]
+      );
+
+      if (!result.rows.length) {
+        return res.status(409).json({
+          error: 'You have already submitted a prediction for this over.'
+        });
+      }
+
+      const row = result.rows[0];
+
+      return res.status(201).json({
+        prediction: {
+          id: Number(row.id),
+          userId: Number(row.user_id),
+          matchId: row.match_id,
+          innings: row.innings,
+          over: row.over_number,
+          bucketId: row.bucket_id,
+          points: row.points,
+          scored: row.scored,
+          createdAt: row.created_at.toISOString()
+        }
+      });
+
+    } catch (error) {
+      console.error('Prediction submission error:', error);
+
+      return res.status(500).json({
+        error: 'Unable to submit prediction.'
       });
     }
-
-    const target = getTargetOver();
-
-    const innings = Number(
-      req.body?.innings ?? target.innings
-    );
-
-    const over = Number(
-      req.body?.over ?? target.over
-    );
-
-    const bucketId =
-      req.body?.bucket ?? req.body?.bucketId;
-
-    if (
-      !Number.isInteger(innings) ||
-      !Number.isInteger(over) ||
-      innings < 1 ||
-      innings > 2 ||
-      over < 0 ||
-      over >= 20
-    ) {
-      return res.status(400).json({
-        error: 'Invalid innings or over.'
-      });
-    }
-
-    if (!RUN_BUCKETS.some(
-      bucket => bucket.id === bucketId
-    )) {
-      return res.status(400).json({
-        error: 'Choose a valid run bucket.'
-      });
-    }
-
-    // Reject predictions unless the exact window is open.
-    const windowIsOpen = Boolean(
-      activePredictionWindow?.open &&
-      activePredictionWindow.innings === innings &&
-      activePredictionWindow.over === over &&
-      innings === target.innings &&
-      over === target.over
-    );
-
-    if (!windowIsOpen) {
-      return res.status(409).json({
-        error: 'Predictions are closed for this over.'
-      });
-    }
-
-    const db = readDb();
-
-    // One prediction per fan per over.
-    const existing = db.predictions.find(
-      prediction =>
-        prediction.userId === req.user.id &&
-        prediction.matchId === 'demo' &&
-        (prediction.innings || 1) === innings &&
-        prediction.over === over
-    );
-
-    if (existing) {
-      return res.status(409).json({
-        error: 'You have already predicted for this over.'
-      });
-    }
-
-    const prediction = {
-      userId: req.user.id,
-      matchId: 'demo',
-      innings,
-      over,
-      bucketId,
-      points: null,
-      scored: false,
-      createdAt: new Date().toISOString()
-    };
-
-    db.predictions.push(prediction);
-    writeDb();
-
-    return res.status(201).json({
-      message: 'Prediction submitted successfully!',
-      prediction
-    });
   }
 );
 
@@ -678,147 +798,154 @@ app.post(
 // LEADERBOARD
 // ==========================================
 
-app.get('/api/matches/:id/leaderboard', (req, res) => {
-  if (req.params.id !== 'demo') {
-    return res.status(404).json({
-      error: 'Match not found.'
+app.get('/api/leaderboard', async (_req, res) => {
+  try {
+    const result = await query(
+      `SELECT
+         u.id AS user_id,
+         u.name,
+         COALESCE(SUM(p.points), 0)::integer AS points,
+         COUNT(p.id)::integer AS predictions
+       FROM users u
+       LEFT JOIN predictions p
+         ON p.user_id = u.id
+        AND p.scored = TRUE
+       GROUP BY u.id, u.name
+       ORDER BY points DESC, u.name ASC`
+    );
+
+    const leaderboard = result.rows.map((row, index) => ({
+      rank: index + 1,
+      userId: Number(row.user_id),
+      name: row.name,
+      points: Number(row.points),
+      predictions: Number(row.predictions)
+    }));
+
+    return res.json({ leaderboard });
+
+  } catch (error) {
+    console.error('Leaderboard error:', error);
+
+    return res.status(500).json({
+      error: 'Unable to fetch leaderboard.'
     });
   }
-
-  const db = readDb();
-
-  const leaderboard = db.users
-    .map(user => {
-      const predictions = db.predictions.filter(
-        prediction => prediction.userId === user.id
-      );
-
-      return {
-        userId: user.id,
-        name: user.name,
-        points: predictions.reduce(
-          (total, prediction) =>
-            total + (prediction.points || 0),
-          0
-        ),
-        predictions: predictions.length,
-        exactPredictions: predictions.filter(
-          prediction =>
-            prediction.scored &&
-            prediction.points === 10
-        ).length
-      };
-    })
-    .filter(user => user.predictions > 0)
-    .sort((a, b) => b.points - a.points);
-
-  return res.json({ leaderboard });
 });
 
 // ==========================================
 // FAN CHAT
 // ==========================================
 
-const blockedWords = [
-  'idiot',
-  'stupid',
-  'moron'
-];
+app.get('/api/matches/:id/chat', async (req, res) => {
+  try {
+    if (req.params.id !== 'demo') {
+      return res.status(404).json({
+        error: 'Match not found.'
+      });
+    }
 
-function containsAbuse(message) {
-  const normalized = message.toLowerCase();
+    const result = await query(
+      `SELECT id, match_id, user_id, name, message, created_at, data
+       FROM chat_messages
+       WHERE match_id = $1
+       ORDER BY created_at ASC
+       LIMIT 100`,
+      ['demo']
+    );
 
-  return blockedWords.some(word =>
-    new RegExp(`\\b${word}\\b`, 'i').test(normalized)
-  );
-}
+    const messages = result.rows.map(row => ({
+      ...row.data,
+      id: row.id,
+      matchId: row.match_id,
+      userId: Number(row.user_id),
+      name: row.name,
+      message: row.message,
+      createdAt: row.created_at.toISOString()
+    }));
 
-// Get recent chat messages
-app.get('/api/matches/:id/chat', requireAuth, (req, res) => {
-  if (req.params.id !== 'demo') {
-    return res.status(404).json({
-      error: 'Match not found.'
+    return res.json({ messages });
+
+  } catch (error) {
+    console.error('Chat fetch error:', error);
+
+    return res.status(500).json({
+      error: 'Unable to fetch chat messages.'
     });
   }
-
-  const messages = readDb().chat
-    .filter(message => message.matchId === 'demo')
-    .slice(-50);
-
-  return res.json({ messages });
 });
 
-// Send a chat message
-app.post('/api/matches/:id/chat', requireAuth, (req, res) => {
-  if (req.params.id !== 'demo') {
-    return res.status(404).json({
-      error: 'Match not found.'
+app.post('/api/matches/:id/chat', requireAuth, async (req, res) => {
+  try {
+    if (req.params.id !== 'demo') {
+      return res.status(404).json({
+        error: 'Match not found.'
+      });
+    }
+
+    const message = String(req.body?.message || '').trim();
+
+    if (!message || message.length > 300) {
+      return res.status(400).json({
+        error: 'Message must contain between 1 and 300 characters.'
+      });
+    }
+
+    if (containsAbuse(message)) {
+      return res.status(400).json({
+        error: 'Please avoid abusive language.'
+      });
+    }
+
+    const result = await query(
+      `INSERT INTO chat_messages (
+         id,
+         match_id,
+         user_id,
+         name,
+         message,
+         created_at,
+         data
+       )
+       VALUES ($1, $2, $3, $4, $5, NOW(), $6)
+       RETURNING *`,
+      [
+        crypto.randomUUID(),
+        'demo',
+        req.user.id,
+        req.user.name,
+        message,
+        JSON.stringify({})
+      ]
+    );
+
+    const row = result.rows[0];
+
+    const savedMessage = {
+      id: row.id,
+      matchId: row.match_id,
+      userId: Number(row.user_id),
+      name: row.name,
+      message: row.message,
+      createdAt: row.created_at.toISOString()
+    };
+
+    broadcast({
+      type: 'chat',
+      message: savedMessage
+    });
+
+    return res.status(201).json({
+      message: savedMessage
+    });
+
+  } catch (error) {
+    console.error('Chat send error:', error);
+
+    return res.status(500).json({
+      error: 'Unable to send chat message.'
     });
   }
-
-  // Accept both the required "text" field and older "message" clients.
-  const messageText = String(
-    req.body?.text ?? req.body?.message ?? ''
-  ).trim();
-
-  if (!messageText) {
-    return res.status(400).json({
-      error: 'Message cannot be empty.'
-    });
-  }
-
-  if (messageText.length > 500) {
-    return res.status(400).json({
-      error: 'Message cannot exceed 500 characters.'
-    });
-  }
-
-  if (containsAbuse(messageText)) {
-    return res.status(422).json({
-      error: 'Please keep the chat respectful.'
-    });
-  }
-
-  // Maximum 5 messages in a rolling 10-second window.
-  const userId = req.user.id;
-  const now = Date.now();
-
-  const recentMessages = (
-    chatRateLimits.get(userId) || []
-  ).filter(time => now - time < 10000);
-
-  if (recentMessages.length >= 5) {
-    return res.status(429).json({
-      error: 'You are sending messages too quickly. Please wait.'
-    });
-  }
-
-  recentMessages.push(now);
-  chatRateLimits.set(userId, recentMessages);
-
-  const db = readDb();
-
-  const chatMessage = {
-    id: `${userId}-${now}`,
-    matchId: 'demo',
-    userId,
-    name: req.user.name,
-    message: messageText,
-    createdAt: new Date().toISOString()
-  };
-
-  db.chat.push(chatMessage);
-  writeDb();
-
-  broadcast({
-    type: 'chat',
-    message: chatMessage
-  });
-
-  return res.status(201).json({
-    message: 'Message sent successfully!',
-    chatMessage
-  });
 });
 
 // ==========================================
@@ -829,30 +956,48 @@ app.post(
   '/api/matches/:id/simulate',
   requireAuth,
   requireAdmin,
-  (req, res) => {
-    if (req.params.id !== 'demo') {
-      return res.status(404).json({
-        error: 'Match not found.'
+  async (req, res) => {
+    try {
+      if (req.params.id !== 'demo') {
+        return res.status(404).json({
+          error: 'Match not found.'
+        });
+      }
+
+      if (
+        activePredictionWindow?.open &&
+        Date.now() < activePredictionWindow.expiresAt
+      ) {
+        return res.status(409).json({
+          error: 'Wait until the prediction window closes before simulating another ball.'
+        });
+      }
+
+      if (simulatorTimer) {
+        clearTimeout(simulatorTimer);
+        simulatorTimer = null;
+      }
+
+      activePredictionWindow = null;
+
+      const ball = await createAndBroadcastBall();
+
+      runSimulator();
+
+      return res.status(201).json(ball);
+
+    } catch (error) {
+      console.error('Admin simulation error:', error);
+
+      return res.status(500).json({
+        error: 'Unable to simulate ball.'
       });
     }
-
-    // Prevent the pending simulator timer from creating
-    // an additional ball immediately after manual simulation.
-    if (simulatorTimer) {
-      clearTimeout(simulatorTimer);
-      simulatorTimer = null;
-    }
-
-    const ball = createAndBroadcastBall();
-
-    runSimulator();
-
-    return res.status(201).json(ball);
   }
 );
 
 // ==========================================
-// WEBSOCKET
+// WEBSOCKET UPGRADE
 // ==========================================
 
 httpServer.on('upgrade', (request, socket, head) => {
@@ -874,121 +1019,177 @@ httpServer.on('upgrade', (request, socket, head) => {
   });
 });
 
-wss.on('connection', (ws, request) => {
-  const url = new URL(
-    request.url,
-    'http://localhost'
-  );
+// ==========================================
+// WEBSOCKET CONNECTION
+// ==========================================
 
-  const since = Math.max(
-    0,
-    Number(url.searchParams.get('since')) || 0
-  );
-
-  // Register before replaying missed balls.
+wss.on('connection', async (ws, req) => {
   clients.add(ws);
-
-  const missedBalls = getBalls(since)
-    .sort((a, b) => a.seq - b.seq);
-
-  for (const ball of missedBalls) {
-    if (ws.readyState !== 1) break;
-
-    ws.send(JSON.stringify({
-      type: 'ball',
-      ...ball
-    }));
-
-    if (ws.readyState !== 1) break;
-
-    ws.send(JSON.stringify({
-      type: 'commentary',
-      seq: ball.seq,
-      commentary: createCommentary(ball)
-    }));
-  }
 
   ws.on('close', () => {
     clients.delete(ws);
   });
 
   ws.on('error', error => {
-    console.error('WebSocket error:', error.message);
+    console.error('WebSocket error:', error);
     clients.delete(ws);
   });
+
+  try {
+    const url = new URL(
+      req.url,
+      'http://localhost'
+    );
+
+    const since = Math.max(
+      0,
+      Number(url.searchParams.get('since')) || 0
+    );
+
+    const balls = await getBalls(since);
+
+    if (ws.readyState === 1) {
+      ws.send(JSON.stringify({
+        type: 'history',
+        balls
+      }));
+    }
+
+  } catch (error) {
+    console.error('WebSocket history error:', error);
+
+    if (ws.readyState === 1) {
+      ws.send(JSON.stringify({
+        type: 'error',
+        message: 'Unable to load match history.'
+      }));
+    }
+  }
 });
 
 // ==========================================
 // LIVE MATCH SIMULATOR
 // ==========================================
 
-function runSimulator() {
-  const currentScore = getScore();
-
-  const [completedOvers, ballsInOver] =
-    currentScore.overs.split('.').map(Number);
-
-  const lastBall = getLatestBall();
-
-  const inningsFinished =
-    currentScore.wickets >= 10 ||
-    completedOvers >= 20;
-
-  const currentOverAlreadyStarted = Boolean(
-    lastBall &&
-    lastBall.innings === currentScore.innings &&
-    lastBall.over === completedOvers
-  );
-
-  const isStartOfOver =
-    !inningsFinished &&
-    ballsInOver === 0 &&
-    !currentOverAlreadyStarted;
-
-  const delay = isStartOfOver ? 15000 : 2500;
-
-  // Open predictions only during the 15-second pause
-  // before the first ball of a new over.
-  if (isStartOfOver) {
-    activePredictionWindow = {
-      innings: currentScore.innings,
-      over: completedOvers,
-      open: true
-    };
-  } else {
-    activePredictionWindow = null;
+async function runSimulator() {
+  if (simulatorTimer) {
+    clearTimeout(simulatorTimer);
+    simulatorTimer = null;
   }
 
-  console.log(
-    `[Simulator] Innings ${currentScore.innings}, ` +
-    `Overs ${currentScore.overs}. ` +
-    (
-      isStartOfOver
-        ? `Prediction window OPEN for 15 seconds: Over ${completedOvers + 1}.`
-        : 'Next ball in 2.5 seconds.'
-    )
+  try {
+    // Wait while the prediction window is open.
+    if (activePredictionWindow?.open) {
+      const remaining =
+        activePredictionWindow.expiresAt - Date.now();
+
+      if (remaining > 0) {
+        simulatorTimer = setTimeout(
+          runSimulator,
+          remaining
+        );
+
+        return;
+      }
+
+      // Close the expired window before the next ball.
+      activePredictionWindow = null;
+    }
+
+    const latestBall = await getLatestBall();
+
+    if (latestBall) {
+      const elapsed =
+        Date.now() - new Date(latestBall.createdAt).getTime();
+
+      if (elapsed < SIMULATOR_INTERVAL) {
+        simulatorTimer = setTimeout(
+          runSimulator,
+          SIMULATOR_INTERVAL - elapsed
+        );
+
+        return;
+      }
+    }
+
+    await createAndBroadcastBall();
+
+  } catch (error) {
+    console.error('Simulator error:', error);
+  }
+
+  const nextDelay = activePredictionWindow?.open
+    ? Math.max(
+        0,
+        activePredictionWindow.expiresAt - Date.now()
+      )
+    : SIMULATOR_INTERVAL;
+
+  simulatorTimer = setTimeout(
+    runSimulator,
+    nextDelay
   );
+}
 
-  simulatorTimer = setTimeout(() => {
-    // Close the window before the delivery is generated.
-    activePredictionWindow = null;
+// ==========================================
+// RESTORE PREDICTION WINDOW AFTER RESTART
+// ==========================================
 
-    createAndBroadcastBall();
+async function restorePredictionWindow() {
+  const lastBall = await getLatestBall();
 
-    runSimulator();
-  }, delay);
+  if (!lastBall) return;
+
+  const completedOver =
+    lastBall.legal && lastBall.ballInOver === 6;
+
+  const inningsFinished = isInningsFinished(lastBall);
+
+  if (!completedOver && !inningsFinished) {
+    return;
+  }
+
+  const elapsed =
+    Date.now() - new Date(lastBall.createdAt).getTime();
+
+  const remaining =
+    PREDICTION_WINDOW_DURATION - elapsed;
+
+  if (remaining <= 0) {
+    return;
+  }
+
+  openPredictionWindow(lastBall, remaining);
+
+  console.log(
+    `Restored prediction window with ${Math.ceil(remaining / 1000)} seconds remaining.`
+  );
 }
 
 // ==========================================
 // START SERVER
 // ==========================================
 
-restoreSequence();
+async function startServer() {
+  try {
+    await testDatabaseConnection();
 
-const PORT = Number(process.env.PORT) || 4000;
+    await restoreSequence();
 
-httpServer.listen(PORT, () => {
-  console.log(`Krikbuzz API running at http://localhost:${PORT}`);
+    await restorePredictionWindow();
 
-  runSimulator();
-});
+    httpServer.listen(PORT, () => {
+      console.log(
+        `Krikbuzz API running at http://localhost:${PORT}`
+      );
+
+      runSimulator();
+    });
+
+  } catch (error) {
+    console.error('Server startup failed:', error);
+    process.exit(1);
+  }
+}
+
+startServer();

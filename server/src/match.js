@@ -1,5 +1,5 @@
 
-import { readDb, writeDb } from './db.js';
+import { query } from './db.js';
 
 const MAX_OVERS = 20;
 const MAX_WICKETS = 10;
@@ -25,23 +25,22 @@ let partnershipRuns = 0;
 let targetRuns = null;
 
 function inningsCompleted() {
-  const allOut = wickets >= MAX_WICKETS;
-  const oversCompleted = legalBalls >= MAX_OVERS * 6;
-  const targetReached =
-    innings === 2 &&
-    targetRuns !== null &&
-    totalRuns >= targetRuns;
-
-  return allOut || oversCompleted || targetReached;
+  return (
+    wickets >= MAX_WICKETS ||
+    legalBalls >= MAX_OVERS * 6 ||
+    (
+      innings === 2 &&
+      targetRuns !== null &&
+      totalRuns >= targetRuns
+    )
+  );
 }
 
 function startNextInnings() {
   if (innings === 1) {
-    // The second innings must score one more run to win.
     targetRuns = totalRuns + 1;
     innings = 2;
   } else {
-    // Start a fresh demo match after the second innings.
     innings = 1;
     targetRuns = null;
   }
@@ -90,12 +89,35 @@ export function getScore() {
   };
 }
 
-export function getBalls(since = 0) {
-  return readDb().balls.filter(ball => ball.seq > since);
+function mapBall(row) {
+  return {
+    ...row.data,
+    seq: Number(row.seq),
+    matchId: row.match_id,
+    innings: row.innings,
+    over: row.over_number,
+    ballInOver: row.ball_in_over,
+    runs: row.runs,
+    wicket: row.wicket,
+    legal: row.legal,
+    label: row.label,
+    score: row.score,
+    createdAt: row.created_at.toISOString()
+  };
 }
 
-export function makeBall() {
-  // Complete the previous innings before generating another delivery.
+export async function getBalls(since = 0) {
+  const result = await query(
+    `SELECT * FROM balls
+     WHERE match_id = $1 AND seq > $2
+     ORDER BY seq ASC`,
+    ['demo', since]
+  );
+
+  return result.rows.map(mapBall);
+}
+
+export async function makeBall() {
   if (inningsCompleted()) {
     startNextInnings();
   }
@@ -136,48 +158,82 @@ export function makeBall() {
     createdAt: new Date().toISOString()
   };
 
-  const db = readDb();
-  db.balls.push(ball);
-  writeDb();
+  await query(
+    `INSERT INTO balls (
+      seq, match_id, innings, over_number, ball_in_over,
+      runs, wicket, legal, label, score, created_at, data
+    )
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+    ON CONFLICT (seq) DO NOTHING`,
+    [
+      ball.seq,
+      ball.matchId,
+      ball.innings,
+      ball.over,
+      ball.ballInOver,
+      ball.runs,
+      ball.wicket,
+      ball.legal,
+      ball.label,
+      JSON.stringify(ball.score),
+      ball.createdAt,
+      JSON.stringify({})
+    ]
+  );
 
   return ball;
 }
 
-export function restoreSequence() {
-  const db = readDb();
-
-  if (!db.balls.length) return;
-
-  const sortedBalls = [...db.balls].sort(
-    (a, b) => a.seq - b.seq
+export async function restoreSequence() {
+  const result = await query(
+    `SELECT * FROM balls
+     WHERE match_id = $1
+     ORDER BY seq ASC`,
+    ['demo']
   );
 
-  const last = sortedBalls[sortedBalls.length - 1];
+  const balls = result.rows.map(mapBall);
+
+  if (!balls.length) {
+    sequence = 0;
+    innings = 1;
+    totalRuns = 0;
+    wickets = 0;
+    legalBalls = 0;
+    partnershipRuns = 0;
+    targetRuns = null;
+    return;
+  }
+
+  const last = balls[balls.length - 1];
 
   sequence = last.seq;
   innings = last.innings || 1;
   totalRuns = Number(last.score.runs || 0);
   wickets = Number(last.score.wickets || 0);
 
-  const [overs, balls] = last.score.overs.split('.').map(Number);
-  legalBalls = overs * 6 + balls;
+  const [overs, ballCount] = last.score.overs
+    .split('.')
+    .map(Number);
+
+  legalBalls = overs * 6 + ballCount;
 
   if (innings === 2) {
-    const firstInningsBalls = sortedBalls.filter(
+    const firstInningsBalls = balls.filter(
       ball => ball.innings === 1
     );
 
-    if (firstInningsBalls.length > 0) {
-      const firstInningsLastBall =
+    if (firstInningsBalls.length) {
+      const firstLast =
         firstInningsBalls[firstInningsBalls.length - 1];
 
-      targetRuns = Number(firstInningsLastBall.score.runs) + 1;
+      targetRuns = Number(firstLast.score.runs) + 1;
     }
   } else {
     targetRuns = null;
   }
 
-  const currentInningsBalls = sortedBalls.filter(
+  const currentInningsBalls = balls.filter(
     ball => ball.innings === innings
   );
 

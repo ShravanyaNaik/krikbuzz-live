@@ -1,18 +1,36 @@
-import fs from 'node:fs';
-import path from 'node:path';
 
-const dataDir = path.resolve('data');
-fs.mkdirSync(dataDir, { recursive: true });
-const file = path.join(dataDir, 'krikbuzz.json');
+import pg from 'pg';
 
-const initial = { balls: [], users: [], predictions: [], chat: [] };
-let state = initial;
-if (fs.existsSync(file)) {
-  try { state = { ...initial, ...JSON.parse(fs.readFileSync(file, 'utf8')) }; }
-  catch { console.warn('Could not read database file; starting with empty data.'); }
+const { Pool } = pg;
+
+if (!process.env.DATABASE_URL) {
+  throw new Error('DATABASE_URL is missing. Check your server/.env file.');
 }
-export function readDb() { return state; }
-export function writeDb() {
-  fs.writeFileSync(file, JSON.stringify(state, null, 2));
+
+export const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: {
+    rejectUnauthorized: false
+  },
+  max: 10,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000
+});
+
+pool.on('error', (err) => {
+  console.error('Unexpected Neon database connection error:', err.message);
+});
+
+export async function query(text, params = []) {
+  return pool.query(text, params);
 }
-export function nextUserId() { return state.users.reduce((m, u) => Math.max(m, u.id), 0) + 1; }
+
+export async function testDatabaseConnection() {
+  const result = await query(
+    'SELECT current_database() AS database, NOW() AS connected_at'
+  );
+
+  console.log('Connected to Neon PostgreSQL:', result.rows[0].database);
+
+  return result.rows[0];
+}
