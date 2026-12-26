@@ -9,7 +9,8 @@ import {
   Sparkles,
   Wifi,
   Lock,
-  Target
+  Target,
+  LogOut
 } from 'lucide-react';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:4000';
@@ -457,7 +458,15 @@ export default function Dashboard() {
           <span className="pulse" /> LIVE MATCH CENTRE
         </div>
 
-        <button onClick={logout}>Logout</button>
+        <button
+  className="logout-button"
+  onClick={logout}
+  type="button"
+  aria-label="Logout from Krikbuzz Live"
+>
+  <LogOut size={16} />
+  <span>Logout</span>
+</button>
       </header>
 
       {/* HERO */}
@@ -914,3 +923,5 @@ export default function Dashboard() {
     </main>
   );
 }
+
+
