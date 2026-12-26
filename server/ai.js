@@ -82,3 +82,59 @@ ${question.trim()}
 
   return UNAVAILABLE_MESSAGE;
 }
+
+
+// ==========================================
+// GEMINI LIVE BALL COMMENTARY
+// ==========================================
+
+export async function generateBallCommentary(ball) {
+  if (quotaExceeded) {
+    return null;
+  }
+
+  try {
+    const prompt = `
+You are Krikbuzz AI, a professional live cricket commentator.
+
+Generate exactly ONE short, natural cricket commentary sentence
+for the delivery described below.
+
+Strict rules:
+- Use ONLY the supplied ball and match data.
+- Never invent player names, team names, events, or statistics.
+- Do not assume missing information.
+- Reflect the actual runs, wicket, extras, and score accurately.
+- Keep the commentary concise and suitable for a live cricket broadcast.
+- Return only the commentary sentence.
+
+Ball data:
+${JSON.stringify(ball)}
+`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-3.8-flash',
+      contents: prompt
+    });
+
+    const commentary = response.text?.trim();
+
+    return commentary ? commentary.slice(0, 240) : null;
+
+  } catch (error) {
+    const status = Number(error.status || error.code);
+    const message = String(error.message || '');
+
+    if (
+      status === 429 ||
+      message.includes('RESOURCE_EXHAUSTED')
+    ) {
+      console.error('Gemini quota exhausted during live commentary.');
+      quotaExceeded = true;
+      return null;
+    }
+
+    console.error('Gemini commentary error:', message);
+    return null;
+  }
+}

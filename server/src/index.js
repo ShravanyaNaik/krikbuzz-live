@@ -8,7 +8,10 @@ import crypto from 'node:crypto';
 import { WebSocketServer } from 'ws';
 import { createServer } from 'node:http';
 
-import { askGemini } from '../ai.js';
+import {
+  askGemini,
+  generateBallCommentary
+} from '../ai.js';
 import { query, testDatabaseConnection } from './db.js';
 import { requireAuth, requireAdmin } from './auth.js';
 
@@ -329,6 +332,7 @@ function createCommentary(ball) {
 // CREATE AND BROADCAST A BALL
 // ==========================================
 
+
 async function createAndBroadcastBall() {
   const ball = await makeBall();
 
@@ -345,19 +349,38 @@ async function createAndBroadcastBall() {
     openPredictionWindow(ball);
   }
 
+  // Broadcast the ball immediately.
   broadcast({
     type: 'ball',
     ...ball
   });
 
+  // Show fallback commentary immediately.
   broadcast({
     type: 'commentary',
     seq: ball.seq,
     commentary: createCommentary(ball)
   });
 
+  // Generate Gemini commentary in the background.
+  // Do not await: live scoring must never wait for Gemini.
+  generateBallCommentary(ball)
+    .then(commentary => {
+      if (commentary) {
+        broadcast({
+          type: 'commentary',
+          seq: ball.seq,
+          commentary
+        });
+      }
+    })
+    .catch(error => {
+      console.error('Live commentary error:', error);
+    });
+
   return ball;
 }
+
 
 // ==========================================
 // HEALTH

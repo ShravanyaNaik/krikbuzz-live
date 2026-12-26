@@ -156,23 +156,32 @@ export default function Dashboard() {
           const message = JSON.parse(event.data);
 
           // LIVE COMMENTARY
-          if (message.type === 'commentary') {
-            setCommentary(previous => {
-              if (previous.some(item => item.seq === message.seq)) {
-                return previous;
-              }
+          // LIVE COMMENTARY
+if (message.type === 'commentary') {
+  setCommentary(previous => {
+    const exists = previous.some(
+      item => item.seq === message.seq
+    );
 
-              return [
-                {
-                  seq: message.seq,
-                  text: message.commentary
-                },
-                ...previous
-              ].slice(0, 10);
-            });
+    if (exists) {
+      return previous.map(item =>
+        item.seq === message.seq
+          ? { ...item, text: message.commentary }
+          : item
+      );
+    }
 
-            return;
-          }
+    return [
+      {
+        seq: message.seq,
+        text: message.commentary
+      },
+      ...previous
+    ].slice(0, 10);
+  });
+
+  return;
+}
 
           // LIVE CHAT
           if (message.type === 'chat') {
