@@ -1,4 +1,3 @@
-
 import { GoogleGenAI } from '@google/genai';
 
 if (!process.env.GEMINI_API_KEY) {
@@ -9,7 +8,13 @@ const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY
 });
 
-let quotaExceeded = false;
+// Separate quota protection for each AI feature
+let askQuotaExceeded = false;
+let commentaryQuotaExceeded = false;
+
+// Limit live commentary API calls
+let lastCommentaryRequest = 0;
+const COMMENTARY_COOLDOWN_MS = 60 * 1000;
 
 const QUOTA_MESSAGE =
   'Our AI assistant has temporarily reached its daily usage limit. Please try again later.';
@@ -20,8 +25,13 @@ const UNAVAILABLE_MESSAGE =
 const sleep = ms =>
   new Promise(resolve => setTimeout(resolve, ms));
 
+
+// ==========================================
+// GEMINI AI MATCH ASSISTANT
+// ==========================================
+
 export async function askGemini(question, matchContext) {
-  if (quotaExceeded) {
+  if (askQuotaExceeded) {
     return QUOTA_MESSAGE;
   }
 
@@ -65,7 +75,7 @@ ${question.trim()}
         message.includes('RESOURCE_EXHAUSTED')
       ) {
         console.error('Gemini daily quota exhausted.');
-        quotaExceeded = true;
+        askQuotaExceeded = true;
         return QUOTA_MESSAGE;
       }
 
@@ -89,9 +99,18 @@ ${question.trim()}
 // ==========================================
 
 export async function generateBallCommentary(ball) {
-  if (quotaExceeded) {
+  if (commentaryQuotaExceeded) {
     return null;
   }
+
+  const now = Date.now();
+
+  // Request Gemini commentary at most once every 60 seconds
+  if (now - lastCommentaryRequest < COMMENTARY_COOLDOWN_MS) {
+    return null;
+  }
+
+  lastCommentaryRequest = now;
 
   try {
     const prompt = `
@@ -130,7 +149,7 @@ ${JSON.stringify(ball)}
       message.includes('RESOURCE_EXHAUSTED')
     ) {
       console.error('Gemini quota exhausted during live commentary.');
-      quotaExceeded = true;
+      commentaryQuotaExceeded = true;
       return null;
     }
 
