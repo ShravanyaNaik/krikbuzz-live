@@ -29,7 +29,7 @@ if (!process.env.JWT_SECRET) {
 
 const PORT = Number(process.env.PORT) || 4000;
 const SIMULATOR_INTERVAL = 3000;
-const PREDICTION_WINDOW_DURATION = 3000;
+const PREDICTION_WINDOW_DURATION = 15000;
 
 const app = express();
 const httpServer = createServer(app);
