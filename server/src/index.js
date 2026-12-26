@@ -52,9 +52,19 @@ app.use('/api', (_req, res, next) => {
 });
 
 app.use(cors({
-  origin: process.env.CLIENT_ORIGIN || 'http://localhost:5173'
-}));
+  origin: (origin, callback) => {
+    const allowedOrigins = [
+      process.env.CLIENT_ORIGIN,
+      'http://localhost:5173'
+    ].filter(Boolean);
 
+    if (!origin || allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error('Not allowed by CORS'));
+    }
+  }
+}));
 app.use(express.json());
 
 // ==========================================
@@ -69,8 +79,11 @@ const RUN_BUCKETS = [
 
 const blockedWords = [
   'idiot',
+  'idiots',
   'stupid',
-  'moron'
+  'moron',
+  'morons',
+  'dumbass'
 ];
 
 const clients = new Set();

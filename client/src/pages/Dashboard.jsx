@@ -155,6 +155,40 @@ export default function Dashboard() {
         try {
           const message = JSON.parse(event.data);
 
+          // REPLAY MISSED BALLS AFTER RECONNECTION
+if (message.type === 'history') {
+  const replayedBalls = Array.isArray(message.balls)
+    ? message.balls
+    : [];
+
+  if (replayedBalls.length > 0) {
+    const latestBall = replayedBalls.reduce(
+      (latest, ball) =>
+        ball.seq > latest.seq ? ball : latest,
+      replayedBalls[0]
+    );
+
+    lastSeq = Math.max(lastSeq, latestBall.seq);
+
+    setScore(latestBall.score);
+
+    setBalls(previous => {
+      const merged = new Map(
+        previous.map(ball => [ball.seq, ball])
+      );
+
+      replayedBalls.forEach(ball => {
+        merged.set(ball.seq, ball);
+      });
+
+      return [...merged.values()]
+        .sort((a, b) => b.seq - a.seq)
+        .slice(0, 20);
+    });
+  }
+
+  return;
+}
           // LIVE COMMENTARY
           // LIVE COMMENTARY
 if (message.type === 'commentary') {
