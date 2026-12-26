@@ -49,7 +49,7 @@ ${question.trim()}
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
+        model: 'gemini-helium',
         contents: prompt
       });
 
@@ -113,7 +113,7 @@ ${JSON.stringify(ball)}
 `;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-helium',
       contents: prompt
     });
 
