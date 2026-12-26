@@ -75,6 +75,10 @@ const clients = new Set();
 let simulatorTimer = null;
 let activePredictionWindow = null;
 
+// Chat rate limit: maximum 5 messages per user every 10 seconds.
+const chatRateLimits = new Map();
+const CHAT_RATE_LIMIT = 5;
+const CHAT_RATE_WINDOW = 10 * 1000;
 // ==========================================
 // HELPER FUNCTIONS
 // ==========================================
@@ -892,10 +896,32 @@ app.post('/api/matches/:id/chat', requireAuth, async (req, res) => {
     }
 
     if (containsAbuse(message)) {
-      return res.status(400).json({
-        error: 'Please avoid abusive language.'
-      });
-    }
+  return res.status(422).json({
+    error: 'Please avoid abusive language.'
+  });
+}
+
+// Allow a maximum of 5 messages per user in 10 seconds.
+const now = Date.now();
+const userId = String(req.user.id);
+
+let rateLimit = chatRateLimits.get(userId);
+
+if (!rateLimit || now - rateLimit.startedAt >= CHAT_RATE_WINDOW) {
+  rateLimit = {
+    startedAt: now,
+    count: 0
+  };
+}
+
+if (rateLimit.count >= CHAT_RATE_LIMIT) {
+  return res.status(429).json({
+    error: 'Chat limit reached. Please wait 10 seconds before sending more messages.'
+  });
+}
+
+rateLimit.count += 1;
+chatRateLimits.set(userId, rateLimit);
 
     const result = await query(
       `INSERT INTO chat_messages (
