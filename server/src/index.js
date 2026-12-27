@@ -753,11 +753,12 @@ app.post(
         });
       }
 
-      const { bucketId } = req.body || {};
+      const { bucketId, bucket: requestedBucket } = req.body || {};
+const selectedBucket = bucketId || requestedBucket;
 
-      const bucket = RUN_BUCKETS.find(
-        item => item.id === bucketId
-      );
+const bucket = RUN_BUCKETS.find(
+  item => item.id === selectedBucket
+);
 
       if (!bucket) {
         return res.status(400).json({
@@ -766,6 +767,18 @@ app.post(
       }
 
       const target = await getTargetOver();
+
+      // Validate the requested innings and over when provided.
+if (
+  (req.body?.innings != null &&
+    Number(req.body.innings) !== Number(target.innings)) ||
+  (req.body?.over != null &&
+    Number(req.body.over) !== Number(target.over))
+) {
+  return res.status(409).json({
+    error: 'Predictions are only allowed for the current over.'
+  });
+}
 
       // A prediction can only be submitted during its active window.
       const windowOpen = isPredictionWindowOpen(target);
@@ -838,7 +851,11 @@ app.post(
 // LEADERBOARD
 // ==========================================
 
-app.get('/api/leaderboard', async (_req, res) => {
+// ==========================================
+// LEADERBOARD
+// ==========================================
+
+const leaderboardHandler = async (_req, res) => {
   try {
     const result = await query(
       `SELECT
@@ -871,6 +888,18 @@ app.get('/api/leaderboard', async (_req, res) => {
       error: 'Unable to fetch leaderboard.'
     });
   }
+};
+
+app.get('/api/leaderboard', leaderboardHandler);
+
+app.get('/api/matches/:id/leaderboard', (req, res) => {
+  if (req.params.id !== 'demo') {
+    return res.status(404).json({
+      error: 'Match not found.'
+    });
+  }
+
+  return leaderboardHandler(req, res);
 });
 
 // ==========================================
@@ -923,7 +952,9 @@ app.post('/api/matches/:id/chat', requireAuth, async (req, res) => {
       });
     }
 
-    const message = String(req.body?.message || '').trim();
+    const message = String(
+  req.body?.text ?? req.body?.message ?? ''
+).trim();
 
     if (!message || message.length > 300) {
       return res.status(400).json({
