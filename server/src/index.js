@@ -864,11 +864,11 @@ const leaderboardHandler = async (_req, res) => {
          COALESCE(SUM(p.points), 0)::integer AS points,
          COUNT(p.id)::integer AS predictions
        FROM users u
-       LEFT JOIN predictions p
-         ON p.user_id = u.id
-        AND p.scored = TRUE
-       GROUP BY u.id, u.name
-       ORDER BY points DESC, u.name ASC`
+INNER JOIN predictions p
+  ON p.user_id = u.id
+ AND p.scored = TRUE
+GROUP BY u.id, u.name
+ORDER BY points DESC, u.name ASC`
     );
 
     const leaderboard = result.rows.map((row, index) => ({
