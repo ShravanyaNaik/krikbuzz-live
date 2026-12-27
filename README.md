@@ -112,7 +112,7 @@ npm install
 Create a `client/.env` file containing:
 
 ```env
-VITE_API_URL=http://localhost:4000
+VITE_API_URL=http://127.0.0.1:4000
 ```
 
 Start the frontend:
@@ -190,7 +190,7 @@ Gemini availability and API quota can affect AI assistant responses.
 
 Users can create an account through the signup page and log in to access the match centre.
 
-The deployed application has been manually checked for login, live score updates, predictions, chat, leaderboard loading and mobile layout.
+The deployed application has been manually checked for login, live score updates, predictions, chat and leaderboard loading.
 
 ## Deployment
 
@@ -207,3 +207,20 @@ The Render free instance may spin down after inactivity, which can cause a delay
 - Redis pub/sub for multi-instance WebSocket broadcasting.
 - Improved AI match summaries.
 - Production monitoring and error logging.
+
+## 13. Technical Trade-offs and Design Decisions
+
+### PostgreSQL for persistent storage
+Neon PostgreSQL was selected to store users, ball events, predictions and chat messages in a relational database. This provides structured data storage, transaction support and persistent records across backend restarts.
+
+### WebSockets for real-time updates
+WebSockets provide a persistent, bidirectional connection between the backend and connected clients. This avoids relying entirely on repeated polling for live match updates. Sequence numbers support replaying missed ball events after reconnection.
+
+### REST APIs for application operations
+REST APIs handle operations such as authentication, retrieving match data, submitting predictions, sending chat messages and asking match-related questions. This keeps request-response operations separate from continuous real-time updates.
+
+### Single-instance deployment
+The current WebSocket broadcasting implementation is designed for the deployed backend instance. If the application scales across multiple backend instances, Redis Pub/Sub or a similar message broker would be needed to distribute live events between instances.
+
+### AI quota and fallback handling
+Gemini is used for the Ask the Match feature. API quota limitations and temporary service errors are handled by the backend. Rule-based commentary and keyword-based chat moderation are used in the current implementation rather than claiming that every delivery receives LLM-generated commentary or every chat message receives AI moderation.
